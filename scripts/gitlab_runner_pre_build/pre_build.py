@@ -59,12 +59,25 @@ def _default_duration():
     )
 
 
-def _expand_prefixes(prefixes, mirror_prefixes, testing_prefix=""):
-    return [
-        prefix.format(prefix=mirror, testing_prefix=testing_prefix)
-        for prefix in prefixes
-        for mirror in mirror_prefixes
-    ]
+# spack-packages' mirror template for stacks that push to <ref>/<stack> (tutorial)
+STACK_MIRROR_TEMPLATE = "stack-single-src-protected-mirrors.yaml.in"
+
+
+def _mirror_prefix(decoded_jwt, stack_mirror):
+    """Return the one mirror prefix this job pushes to; STS caps the session
+    policy at 2,048 characters, so there is no room for more."""
+    prefix = decoded_jwt["ref"]
+    if decoded_jwt["aud"] == "pr_binary_mirror":
+        project = decoded_jwt["project_path"].rsplit("/", 1)[-1]
+        prefix = f"{project}/{prefix}"
+    if stack_mirror:
+        prefix = f"{prefix}/{stack_mirror}"
+
+    # Optionally nest the mirror under a testing prefix: "<testing>/<prefix>"
+    testing_prefix = os.environ.get("SPACK_CI_TESTING_PREFIX", "")
+    if testing_prefix:
+        prefix = f"{IMPOLITE_CHARS.sub('_', testing_prefix)}/{prefix}"
+    return prefix
 
 
 def _token_to_sts_request(
@@ -88,42 +101,28 @@ def _token_to_sts_request(
     bucket_arn = os.environ[f"{arn_prefix}_BINARY_MIRROR_BUCKET_ARN"]
 
     # Copy-only pipelines are not covered as they are no longer used.
-    prefix_parts = [decoded_jwt["ref"]]
-    if decoded_jwt["aud"] == "pr_binary_mirror":
-        prefix_parts.insert(0, decoded_jwt["project_path"].rsplit("/", 1)[-1])
-    mirror_prefix = "/".join(prefix_parts)
-
-    # Some stacks (tutorial) still write to their own mirror prefix.
-    # If a valid non-empty stack name is found we should also allow
-    # the stack prefixed mirrors.
+    # spack ci generate sets the literal "None" when there is no stack
     stack = os.environ.get("SPACK_CI_STACK_NAME", "")
     if stack in ("", "None"):
         stack = None
     elif not VALID_STACK.fullmatch(stack):
         raise ValueError(f"Invalid SPACK_CI_STACK_NAME: {stack}")
+    # A stack pushes either to its own mirror (tutorial, protected only) or to a
+    # view in the ref's mirror
+    template = os.environ.get("PIPELINE_MIRROR_TEMPLATE")
+    stack_mirror = None
+    if stack and template == STACK_MIRROR_TEMPLATE and arn_prefix == "PROTECTED":
+        stack_mirror = stack
+    uses_view = stack is not None and stack_mirror is None
+    mirror_prefix = _mirror_prefix(decoded_jwt, stack_mirror)
 
-    mirror_prefixes = [mirror_prefix]
-    if stack is not None:
-        mirror_prefixes.append("/".join([mirror_prefix, stack]))
+    def resources(*paths):
+        return [f"{bucket_arn}/{mirror_prefix}/{path}" for path in paths]
 
-    # Optionally nest every path under a testing prefix: "<testing>/<prefix>/..."
-    testing_prefix = os.environ.get("SPACK_CI_TESTING_PREFIX", "")
-    if testing_prefix:
-        testing_prefix = IMPOLITE_CHARS.sub("_", testing_prefix) + "/"
-
-    read_resources = [
-        f"{bucket_arn}/{{testing_prefix}}{{prefix}}/v3/*",
-        f"{bucket_arn}/{{testing_prefix}}{{prefix}}/blobs/*",
-    ]
+    read_resources = resources("v3/*", "blobs/*")
     # Allow writing blobs.
     # Until the --no-push-keys option is added we also need to allow pushing keys as well.
-    write_resources = {
-        f"{bucket_arn}/{{testing_prefix}}{{prefix}}/blobs/*",
-        f"{bucket_arn}/{{testing_prefix}}{{prefix}}/v3/manifests/key/*",
-        f"{bucket_arn}/{{testing_prefix}}{{prefix}}/v3/layout.json",
-    }
-    # Exact resources, added after expansion so they are not repeated per mirror prefix
-    extra_write_resources = []
+    write_paths = ["blobs/*", "v3/manifests/key/*", "v3/layout.json"]
     if "SPACK_JOB_SPEC_DAG_HASH" in os.environ:
         # If this job is associated with a spec allow writing the spec manifest
         spec_name = os.environ.get("SPACK_JOB_SPEC_PKG_NAME", "")
@@ -146,25 +145,21 @@ def _token_to_sts_request(
             "_", f"{spec_name}-{spec_version}-{spec_hash}"
         )
         spec_manifest += ".spec.manifest.json"
-        write_resources.add(
-            f"{bucket_arn}/{{testing_prefix}}{{prefix}}/v3/manifests/spec/{spec_name}/{spec_manifest}"
-        )
+        write_paths.append(f"v3/manifests/spec/{spec_name}/{spec_manifest}")
     elif "rebuild-index" == os.environ.get("CI_JOB_NAME", ""):
-        index = "index.manifest.json"
-        write_resources.add(
-            f"{bucket_arn}/{{testing_prefix}}{{prefix}}/v3/manifests/index/{index}"
-        )
-        if stack is not None:
-            # Include the view manifest only for the top level mirror. It is not a
-            # template, so mirror_prefix is never passed through str.format().
-            extra_write_resources.append(
-                f"{bucket_arn}/{testing_prefix}{mirror_prefix}/v3/manifests/index/{stack}/{index}"
-            )
+        # A stack with a view writes only its view index (update-index --name <stack>)
+        index = f"{stack}/index.manifest.json" if uses_view else "index.manifest.json"
+        write_paths.append(f"v3/manifests/index/{index}")
     elif "sign-pkgs" == os.environ.get("CI_JOB_NAME", ""):
         # Signing may write any spec manifest that lacks a release signature
-        write_resources.add(
-            f"{bucket_arn}/{{testing_prefix}}{{prefix}}/v3/manifests/spec/*"
-        )
+        write_paths.append("v3/manifests/spec/*")
+
+    list_prefixes = [
+        mirror_prefix,
+        f"{mirror_prefix}/",
+        f"{mirror_prefix}/v3/*",
+        f"{mirror_prefix}/blobs/*",
+    ]
 
     assume_role_kwargs["Policy"] = json.dumps(
         {
@@ -177,12 +172,7 @@ def _token_to_sts_request(
                         "s3:DeleteObject",
                         "s3:AbortMultipartUpload",
                     ],
-                    "Resource": sorted(
-                        _expand_prefixes(
-                            write_resources, mirror_prefixes, testing_prefix
-                        )
-                        + extra_write_resources
-                    ),
+                    "Resource": sorted(resources(*write_paths)),
                 },
                 {
                     "Effect": "Allow",
@@ -190,29 +180,14 @@ def _token_to_sts_request(
                         "s3:List*",
                         "s3:Get*",
                     ],
-                    "Resource": _expand_prefixes(
-                        read_resources, mirror_prefixes, testing_prefix
-                    ),
+                    "Resource": read_resources,
                 },
                 {
                     # ListBucket applies to the bucket itself, so scope it with s3:prefix instead
                     "Effect": "Allow",
                     "Action": "s3:ListBucket",
                     "Resource": bucket_arn,
-                    "Condition": {
-                        "StringLike": {
-                            "s3:prefix": _expand_prefixes(
-                                [
-                                    "{testing_prefix}{prefix}",
-                                    "{testing_prefix}{prefix}/",
-                                    "{testing_prefix}{prefix}/v3/*",
-                                    "{testing_prefix}{prefix}/blobs/*",
-                                ],
-                                mirror_prefixes,
-                                testing_prefix,
-                            )
-                        }
-                    },
+                    "Condition": {"StringLike": {"s3:prefix": list_prefixes}},
                 },
             ]
         }
